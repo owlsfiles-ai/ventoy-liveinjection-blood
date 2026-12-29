@@ -1,0 +1,5 @@
+Package {
+    name: "ventoy_live_injection"
+    version: "0.1.0"
+    entry: "ventoy_live_injection.main"
+}

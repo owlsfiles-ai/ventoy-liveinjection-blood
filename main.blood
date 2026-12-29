@@ -1,0 +1,1112 @@
+namespace ventoy_live_injection
+
+// ventoy-live-injection (Blood edition): build live_injection.tar.gz
+// for the Ventoy injection plugin, which copies files into a Linux
+// live OS at boot. Re-implements pack.sh from ventoy/LiveInjection
+// (GPL-3.0) with a self-contained, deterministic ustar + gzip writer
+// (stored deflate blocks: valid gzip, larger than compressed, no
+// external tar/7za needed) and with two upstream hook bugs fixed:
+//  1. injection_common/dracut/fallback hooks called chown_for_live
+//     without sourcing distro/functions.sh, so the live-user
+//     ownership fix silently never ran on arch/manjaro/dracut/fallback.
+//  2. distro/fallback/hook.sh copied injection_common_hook.sh into
+//     /hooks/ but edited /init to run injection_fallback_hook.sh,
+//     which was never copied, so fallback injected nothing at all.
+//
+// Archive layout (exactly what Ventoy expects):
+//   live_injection_7ed136ec_.../hook.sh
+//   live_injection_7ed136ec_.../distro/**.sh
+//   live_injection_7ed136ec_.../sysroot.tar.gz   (contains sysroot/**)
+
+pub fn workdir() -> str {
+    "live_injection_7ed136ec_7a61_4b54_adc3_ae494d5106ea"
+}
+
+pub fn usage() -> str {
+    "ventoy-live-injection 0.1.0 (Blood edition) — Ventoy live injection packer\n\nUSAGE:\n  ventoy-live-injection pack SYSROOT_DIR [-o live_injection.tar.gz]\n                             [--hooks-dir DIR] [--force]\n  ventoy-live-injection list ARCHIVE.tar.gz\n  ventoy-live-injection verify ARCHIVE.tar.gz\n  ventoy-live-injection hooks --out DIR [--force]\n  ventoy-live-injection --help | --version\n\nSYSROOT_DIR mirrors the live system's root: files under\nSYSROOT_DIR/home/ubuntu/Desktop/ land in /home/ubuntu/Desktop/.\nThen reference the archive from /ventoy/ventoy.json, e.g.:\n  {\"injection\": [{\"image\": \"/ubuntu.iso\",\n                  \"archive\": \"/ventoy/live_injection.tar.gz\"}]}\n\n--hooks-dir uses DIR/hook.sh and DIR/distro/** instead of the\nembedded (bug-fixed) hook scripts. `hooks --out DIR` writes the\nembedded scripts out so you can customise them.\n"
+}
+
+pub fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+pub struct Entry {
+    path: str,
+    mode: u64,
+    data: Vec<u8>,
+    is_dir: bool,
+}
+
+pub struct TarEntry {
+    path: str,
+    size: u64,
+    is_dir: bool,
+    data_off: u64,
+}
+
+// ---------- CRC32 (IEEE), arithmetic in u64 ----------
+pub fn crc32(data: Vec<u8>) -> u64 {
+    let table: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < 256 {
+        let c = i
+        let k: u64 = 0
+        while k < 8 {
+            if c % 2 == 1 {
+                c = xor64(3988292384, c / 2)
+            } else {
+                c = c / 2
+            }
+            k = k + 1
+        }
+        table.push(c)
+        i = i + 1
+    }
+    let crc: u64 = 4294967295
+    let j: u64 = 0
+    while j < data.len() {
+        let idx = xor64(crc, data[j].to_u64()) % 256
+        crc = xor64(table[idx], crc / 256)
+        j = j + 1
+    }
+    xor64(crc, 4294967295)
+}
+
+pub fn xor64(a: u64, b: u64) -> u64 {
+    let r: u64 = 0
+    let bit: u64 = 1
+    let i: u64 = 0
+    while i < 32 {
+        let abit = (a / bit) % 2
+        let bbit = (b / bit) % 2
+        if abit != bbit {
+            r = r + bit
+        }
+        bit = bit * 2
+        i = i + 1
+    }
+    r
+}
+
+pub fn push_u16le(mut v: Vec<u8>, n: u64) {
+    v.push((n % 256).to_u8())
+    v.push(((n / 256) % 256).to_u8())
+}
+
+pub fn push_u32le(mut v: Vec<u8>, n: u64) {
+    v.push((n % 256).to_u8())
+    v.push(((n / 256) % 256).to_u8())
+    v.push(((n / 65536) % 256).to_u8())
+    v.push(((n / 16777216) % 256).to_u8())
+}
+
+// gzip with stored (uncompressed) deflate blocks.
+pub fn gzip_stored(data: Vec<u8>) -> Vec<u8> {
+    let outb: Vec<u8> = [31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8]
+    if data.is_empty() {
+        outb.push(1u8)
+        outb.push(0u8)
+        outb.push(0u8)
+        outb.push(255u8)
+        outb.push(255u8)
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let n: u64 = if data.len() - pos < 65535 { data.len() - pos } else { 65535 }
+        let last = pos + n >= data.len()
+        outb.push(if last { 1u8 } else { 0u8 })
+        push_u16le(mut outb, n)
+        push_u16le(mut outb, 65535 - n)
+        let i: u64 = 0
+        while i < n {
+            outb.push(data[pos + i])
+            i = i + 1
+        }
+        pos = pos + n
+    }
+    push_u32le(mut outb, crc32(data))
+    push_u32le(mut outb, data.len() % 4294967296)
+    outb
+}
+
+pub fn le16(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256
+}
+
+pub fn le32(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256 + data[at + 2].to_u64() * 65536 + data[at + 3].to_u64() * 16777216
+}
+
+pub fn gunzip_stored(data: Vec<u8>, mut err: Vec<str>) -> Vec<u8> {
+    let outb: Vec<u8> = Vec.new()
+    if data.len() < 18 || data[0] != 31u8 || data[1] != 139u8 || data[2] != 8u8 {
+        err[0] = "not a gzip file"
+        return outb
+    }
+    if data[3] != 0u8 {
+        err[0] = "gzip with extra header fields is not supported by list/verify; use tar -tzf"
+        return outb
+    }
+    let pos: u64 = 10
+    let done = false
+    while !done {
+        if pos + 5 > data.len() {
+            err[0] = "truncated gzip stored block"
+            return outb
+        }
+        let bfinal = data[pos].to_u64() % 2
+        let btype = (data[pos].to_u64() / 2) % 4
+        if btype != 0 {
+            err[0] = "archive uses compressed deflate blocks; list/verify only read archives written by this tool (stored blocks) — use tar -tzf for others"
+            return outb
+        }
+        let len = le16(data, pos + 1)
+        let nlen = le16(data, pos + 3)
+        if len + nlen != 65535 {
+            err[0] = "corrupt gzip stored block (LEN/NLEN mismatch)"
+            return outb
+        }
+        pos = pos + 5
+        if pos + len > data.len() {
+            err[0] = "truncated gzip stored block data"
+            return outb
+        }
+        let i: u64 = 0
+        while i < len {
+            outb.push(data[pos + i])
+            i = i + 1
+        }
+        pos = pos + len
+        if bfinal == 1 {
+            done = true
+        }
+    }
+    if pos + 8 > data.len() {
+        err[0] = "truncated gzip trailer"
+        return outb
+    }
+    if le32(data, pos) != crc32(outb) {
+        err[0] = "gzip CRC32 mismatch (corrupt archive)"
+        return outb
+    }
+    if le32(data, pos + 4) != outb.len() % 4294967296 {
+        err[0] = "gzip ISIZE mismatch (corrupt archive)"
+        return outb
+    }
+    outb
+}
+
+// ---------- ustar ----------
+pub fn write_octal(mut h: Vec<u8>, at: u64, width: u64, value: u64) {
+    let digits = "01234567"
+    let v = value
+    let i = width - 1
+    while i > 0 {
+        i = i - 1
+        h[at + i] = digits.byte(v % 8)
+        v = v / 8
+    }
+    h[at + width - 1] = 0u8
+}
+
+pub fn write_str(mut h: Vec<u8>, at: u64, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        h[at + i] = s.byte(i)
+        i = i + 1
+    }
+}
+
+pub fn tar(entries: Vec<Entry>, mut err: Vec<str>) -> Vec<u8> {
+    let outb: Vec<u8> = Vec.new()
+    let eidx: u64 = 0
+    while eidx < entries.len() {
+        let e = entries[eidx]
+        let h: Vec<u8> = Vec.filled<u8>(512, 0u8)
+        let name = e.path.clone()
+        let prefix = ""
+        if e.path.len() > 100 {
+            let split: u64 = 0
+            let found = false
+            let i: u64 = 0
+            while i < e.path.len() {
+                if e.path.byte(i) == 47u8 && i <= 155 && e.path.len() - i - 1 <= 100 {
+                    split = i
+                    found = true
+                }
+                i = i + 1
+            }
+            if !found {
+                err[0] = "path too long for ustar: ${e.path}"
+                return outb
+            }
+            prefix = e.path[0..split].clone()
+            name = e.path[split + 1..e.path.len()].clone()
+        }
+        write_str(mut h, 0, name)
+        write_octal(mut h, 100, 8, e.mode)
+        write_octal(mut h, 108, 8, 0)
+        write_octal(mut h, 116, 8, 0)
+        write_octal(mut h, 124, 12, e.data.len())
+        write_octal(mut h, 136, 12, 0)
+        let i: u64 = 148
+        while i < 156 {
+            h[i] = 32u8
+            i = i + 1
+        }
+        h[156] = if e.is_dir { 53u8 } else { 48u8 }
+        write_str(mut h, 257, "ustar")
+        h[262] = 0u8
+        write_str(mut h, 263, "00")
+        if prefix != "" {
+            write_str(mut h, 345, prefix)
+        }
+        let sum: u64 = 0
+        let j: u64 = 0
+        while j < 512 {
+            sum = sum + h[j].to_u64()
+            j = j + 1
+        }
+        // checksum: 6 octal digits, NUL, space
+        let digits = "01234567"
+        let v = sum
+        let k: u64 = 6
+        while k > 0 {
+            k = k - 1
+            h[148 + k] = digits.byte(v % 8)
+            v = v / 8
+        }
+        h[154] = 0u8
+        h[155] = 32u8
+        let m: u64 = 0
+        while m < 512 {
+            outb.push(h[m])
+            m = m + 1
+        }
+        let n: u64 = 0
+        while n < e.data.len() {
+            outb.push(e.data[n])
+            n = n + 1
+        }
+        let pad = (512 - e.data.len() % 512) % 512
+        let p: u64 = 0
+        while p < pad {
+            outb.push(0u8)
+            p = p + 1
+        }
+        eidx = eidx + 1
+    }
+    let z: u64 = 0
+    while z < 1024 {
+        outb.push(0u8)
+        z = z + 1
+    }
+    outb
+}
+
+pub fn field_str(data: Vec<u8>, at: u64, width: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < width && data[at + i] != 0u8 {
+        buf.push_byte(data[at + i])
+        i = i + 1
+    }
+    let v = std.bytes.Bytes.into_vec(move buf)
+    let s = try { std.text.from_utf8(v)? } catch { std.Malformed { .. } => "" }
+    s
+}
+
+pub fn parse_octal(data: Vec<u8>, at: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        let b = data[at + i]
+        if b >= 48u8 && b <= 55u8 {
+            v = v * 8 + (b.to_u64() - 48)
+        }
+        i = i + 1
+    }
+    v
+}
+
+pub fn parse_tar(data: Vec<u8>) -> Vec<TarEntry> {
+    let entries: Vec<TarEntry> = Vec.new()
+    let pos: u64 = 0
+    while pos + 512 <= data.len() {
+        let allzero = true
+        let i: u64 = 0
+        while i < 512 {
+            if data[pos + i] != 0u8 {
+                allzero = false
+                i = 512
+            } else {
+                i = i + 1
+            }
+        }
+        if allzero {
+            pos = data.len()
+        } else {
+            let name = field_str(data, pos, 100)
+            let prefix = field_str(data, pos + 345, 155)
+            let path = if prefix == "" { name } else { "${prefix}/${name}" }
+            let size = parse_octal(data, pos + 124, 12)
+            if pos + 512 + size > data.len() {
+                return entries
+            }
+            let is_dir = data[pos + 156] == 53u8 || path.ends_with("/")
+            entries.push(TarEntry { path: path, size: size, is_dir: is_dir, data_off: pos + 512 })
+            pos = pos + 512 + ((size + 511) / 512) * 512
+        }
+    }
+    entries
+}
+
+// ---------- collect ----------
+pub fn collect_into(dir: str, prefix: str, mut entries: Vec<Entry>, mut err: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if err[0] != "" {
+        return
+    }
+    let items = std.sys.Fs.list(dir)?
+    let i: u64 = 0
+    while i < items.len() {
+        let name = items[i].name.clone()
+        let kind = items[i].kind
+        let path = "${dir}/${name}"
+        if kind == std.sys.FileKind.Symlink {
+            err[0] = "${path} is a symlink; symlinks are not packed (copy the target instead)"
+            return
+        }
+        let st = std.sys.Fs.stat(path)?
+        let mode = st.mode.to_u64() % 4096
+        if kind == std.sys.FileKind.Dir {
+            entries.push(Entry { path: "${prefix}${name}/", mode: mode, data: Vec.new(), is_dir: true })
+            collect_into(path, "${prefix}${name}/", mut entries, mut err)?
+        } else if kind == std.sys.FileKind.File {
+            let data = std.sys.Fs.read(path)?
+            entries.push(Entry { path: "${prefix}${name}", mode: mode, data: data, is_dir: false })
+        } else {
+            err[0] = "${path} is not a regular file or directory"
+            return
+        }
+        i = i + 1
+    }
+}
+
+pub fn sort_entries(mut entries: Vec<Entry>) {
+    entries.sort_by(|x, y| if x.path < y.path { std.Ordering.Less } else if x.path > y.path { std.Ordering.Greater } else { std.Ordering.Equal })
+}
+
+pub fn hook_sh() -> str {
+    r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+datadir=$(ls -1 / | grep live_injection_)
+ostype=$1
+
+echo "datadir=$datadir"
+echo "ostype=$ostype"
+
+if [ -d "/$datadir" -a -n "$ostype" ]; then
+    :
+else
+    exit 0
+fi
+
+tar -xzf /$datadir/sysroot.tar.gz -C /$datadir/ && rm -f /$datadir/sysroot.tar.gz
+chmod -R 777 /$datadir/sysroot
+
+check_possible_os_type() {
+    if [ -d /lib/dracut/hooks/pre-pivot ]; then
+        echo 'rhel7'; return
+    fi
+
+    if grep -q 'mount_handler=' /init; then
+        if [ -d /hooks ]; then
+            echo 'arch'; return
+        fi
+    fi
+
+    if [ -d /scripts ]; then
+        if ls -1 /scripts/ | grep -q bottom; then
+            echo 'debian'; return
+        fi
+    fi
+
+    if [ -d /live/custom ]; then
+        echo 'debian'; return
+    fi
+
+    if [ -d /var/lib/dracut/hooks ]; then
+        echo 'dracut'; return
+    fi
+
+    echo 'fallback'
+}
+
+if [ ! -f /$datadir/distro/$ostype/hook.sh ]; then
+    echo "/$datadir/distro/$ostype/hook.sh not exist, now check possible os type"
+    ostype=$(check_possible_os_type)
+    echo "check_possible_os_type=$ostype"
+fi
+
+CurDir=$(pwd)
+if [ -f /$datadir/distro/$ostype/hook.sh ]; then
+    cd /$datadir/distro/$ostype/
+    sh /$datadir/distro/$ostype/hook.sh
+    cd $CurDir
+else
+    echo "/$datadir/distro/$ostype/hook.sh finally not exist"
+fi
+"############
+}
+
+pub fn distro_paths() -> Vec<str> {
+    ["functions.sh", "arch/hook.sh", "debian/hook.sh", "dracut/hook.sh", "fallback/hook.sh", "manjaro/hook.sh", "rhel7/hook.sh", "injection_antix_hook.sh", "injection_bottom_hook.sh", "injection_common_hook.sh", "injection_dracut_hook.sh", "injection_fallback_hook.sh"]
+}
+
+pub fn distro_contents() -> Vec<str> {
+    [
+r############"#!/bin/sh
+
+get_live_uid_gid() {
+    vnewroot=$1
+
+    if [ ! -f $vnewroot/etc/passwd ]; then
+        echo ""; return
+    fi
+
+    vusercnt=$(ls -1 $vnewroot/home/ | wc -l)
+    if [ $vusercnt -ne 1 ]; then
+        echo ""; return
+    fi
+
+    vlive=$(ls -1 $vnewroot/home/)
+    grep "^$vlive" $vnewroot/etc/passwd | awk -F: '{print $3":"$4}'
+}
+
+chown_for_live() {
+    vdir=$1
+    vnewsys=$2
+
+    vid=$(get_live_uid_gid $vnewsys)
+    if [ -z "$vid" ]; then
+        return
+    fi
+
+    volddir=$(pwd)
+    cd $vdir
+    find . | while read line; do
+        if [ "$line" = "." ]; then
+            continue
+        fi
+
+        if [ -f "$line" ]; then
+            chown $vid "$line"
+        elif [ -d "$line" ]; then
+            vpath=${line#*/}
+            if [ ! -d "$vnewsys/$vpath" ]; then
+                chown $vid "$line"
+            fi
+        fi
+    done
+    cd $volddir
+}
+
+vtlive_log() {
+    echo "$@" >> /ventoy/log
+}
+
+ventoy_new_root_dir() {
+    for vroot in /sysroot /newroot /new_root /root /live/aufs /pup_new; do
+        if [ -d $vroot/etc ]; then
+            echo "$vroot"
+            return
+        fi
+    done
+    echo ''
+}
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+cp -a ../injection_common_hook.sh /hooks/
+sed "/run_latehook/a sh /hooks/injection_common_hook.sh /new_root" -i /init
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+if [ -d /scripts ]; then
+    echo "/scripts exist ..."
+    ls -1 /scripts/ | grep bottom | while read line; do
+        if [ -d /scripts/$line ]; then
+            cp -a ../injection_bottom_hook.sh /scripts/$line/99injection_bottom_hook.sh
+            dos2unix /scripts/$line/99injection_bottom_hook.sh
+            chmod +x /scripts/$line/99injection_bottom_hook.sh
+
+            echo "Copy injection_bottom_hook.sh --> /scripts/$line/99injection_bottom_hook.sh"
+
+            if [ -f /scripts/$line/ORDER ]; then
+                echo "/scripts/$line/99injection_bottom_hook.sh" >> /scripts/$line/ORDER
+            fi
+        fi
+    done
+elif [ -d /live/custom ]; then
+    echo "/live/custom exist ..."
+    ls -1 /live/custom/ | while read line; do
+        echo "Copy injection_antix_hook.sh --> /live/custom/$line/7.sh"
+        cat ../injection_antix_hook.sh >> /live/custom/$line/7.sh
+    done
+else
+    echo "###### unsupported hook type #########"
+fi
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+if [ -d /var/lib/dracut/hooks ]; then
+    DRACUTDIR=/var/lib/dracut/hooks
+else
+    DRACUTDIR=/lib/dracut/hooks
+fi
+
+cp -a ../injection_dracut_hook.sh $DRACUTDIR/pre-pivot/99-injection_dracut_hook.sh
+dos2unix $DRACUTDIR/pre-pivot/99-injection_dracut_hook.sh
+chmod +x $DRACUTDIR/pre-pivot/99-injection_dracut_hook.sh
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+if grep -q 'run_latehook' /init; then
+    echo 'run_latehook exist ...'
+    cp -a ../injection_fallback_hook.sh /hooks/
+    sed "/run_latehook/a sh /hooks/injection_fallback_hook.sh" -i /init
+elif [ -d /scripts ]; then
+    echo "/scripts exist ..."
+    ls -1 /scripts/ | grep bottom | while read line; do
+        if [ -d /scripts/$line ]; then
+            cp -a ../injection_bottom_hook.sh /scripts/$line/99injection_bottom_hook.sh
+            dos2unix /scripts/$line/99injection_bottom_hook.sh
+            chmod +x /scripts/$line/99injection_bottom_hook.sh
+
+            echo "Copy injection_bottom_hook.sh --> /scripts/$line/99injection_bottom_hook.sh"
+
+            if [ -f /scripts/$line/ORDER ]; then
+                echo "/scripts/$line/99injection_bottom_hook.sh" >> /scripts/$line/ORDER
+            fi
+        fi
+    done
+fi
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+cp -a ../injection_common_hook.sh /hooks/
+sed "/run_latehook/a sh /hooks/injection_common_hook.sh /new_root" -i /init
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+cp -a ../injection_dracut_hook.sh /lib/dracut/hooks/pre-pivot/99-injection_dracut_hook.sh
+dos2unix /lib/dracut/hooks/pre-pivot/99-injection_dracut_hook.sh
+chmod +x /lib/dracut/hooks/pre-pivot/99-injection_dracut_hook.sh
+"############,
+r############"
+ventoy_live_injection() {
+    local datadir=$(ls -1 / | grep live_injection_)
+
+    [ -f /$datadir/done ] && return
+    echo $0 > /$datadir/done
+
+    . /$datadir/distro/functions.sh
+
+    vroot=$1
+
+    if [ -d $vroot/etc ]; then
+        chown_for_live "/$datadir/sysroot" $vroot
+        cp -a /$datadir/sysroot/* $vroot/
+    fi
+}
+
+ventoy_live_injection $NEW_ROOT
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+datadir=$(ls -1 / | grep live_injection_)
+
+[ -f /$datadir/done ] && exit 0
+echo $* > /$datadir/done
+
+. /$datadir/distro/functions.sh
+
+vroot=$(ventoy_new_root_dir)
+
+vtlive_log "======================================"
+vtlive_log "$0 called ..."
+
+if [ -n "$vroot" ]; then
+    chown_for_live "/$datadir/sysroot" $vroot
+
+    vtlive_log "Copy /$datadir/sysroot/* to $vroot/"
+    cp -a /$datadir/sysroot/* $vroot/
+else
+    vtlive_log "$vroot/etc not exist"
+fi
+
+if [ -d "$vroot/var/log" ]; then
+    cat /ventoy/log > $vroot/var/log/ventoy.log
+fi
+
+vtlive_log "======================================"
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+datadir=$(ls -1 / | grep live_injection_)
+
+[ -f /$datadir/done ] && exit 0
+echo $* > /$datadir/done
+
+. /$datadir/distro/functions.sh
+
+vroot=$1
+
+if [ -d $vroot/etc ]; then
+    chown_for_live "/$datadir/sysroot" $vroot
+    cp -a /$datadir/sysroot/* $vroot/
+fi
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+datadir=$(ls -1 / | grep live_injection_)
+
+[ -f /$datadir/done ] && exit 0
+echo $* > /$datadir/done
+
+. /$datadir/distro/functions.sh
+
+vroot=$(ventoy_new_root_dir)
+if [ -n "$vroot" ]; then
+    chown_for_live "/$datadir/sysroot" $vroot
+    cp -a /$datadir/sysroot/* $vroot/
+fi
+"############,
+r############"#!/bin/sh
+
+PATH=/ventoy/busybox:$PATH
+
+datadir=$(ls -1 / | grep live_injection_)
+
+[ -f /$datadir/done ] && exit 0
+echo $* > /$datadir/done
+
+. /$datadir/distro/functions.sh
+
+vroot=$(ventoy_new_root_dir)
+if [ -n "$vroot" ]; then
+    chown_for_live "/$datadir/sysroot" $vroot
+    cp -a /$datadir/sysroot/* $vroot/
+fi
+"############,
+    ]
+}
+
+
+pub fn embedded_entries() -> Vec<Entry> {
+    let wd = workdir()
+    let entries: Vec<Entry> = Vec.new()
+    entries.push(Entry { path: "${wd}/hook.sh", mode: 493, data: std.bytes.of_str(hook_sh()), is_dir: false })
+    let paths = distro_paths()
+    let contents = distro_contents()
+    let i: u64 = 0
+    while i < paths.len() {
+        let rel = paths[i].clone()
+        // parent dir entries, deduplicated
+        let parts = rel.split("/")
+        let acc = "${wd}/distro"
+        push_dir_once(mut entries, "${acc}/")
+        let j: u64 = 0
+        while j + 1 < parts.len() {
+            acc = "${acc}/${parts[j]}"
+            push_dir_once(mut entries, "${acc}/")
+            j = j + 1
+        }
+        entries.push(Entry { path: "${wd}/distro/${rel}", mode: 493, data: std.bytes.of_str(contents[i].clone()), is_dir: false })
+        i = i + 1
+    }
+    sort_entries(mut entries)
+    entries
+}
+
+pub fn push_dir_once(mut entries: Vec<Entry>, path: str) {
+    let i: u64 = 0
+    let found = false
+    while i < entries.len() {
+        if entries[i].path == path {
+            found = true
+            i = entries.len()
+        } else {
+            i = i + 1
+        }
+    }
+    if !found {
+        entries.push(Entry { path: path.clone(), mode: 493, data: Vec.new(), is_dir: true })
+    }
+}
+
+pub fn pack(sysroot: str, out_path: str, hooks_dir: str, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.stat(sysroot)? } catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
+    if st.kind != std.sys.FileKind.Dir {
+        std.sys.Stdio.eprintln("error: sysroot ${sysroot} is not a directory")
+        return 1u8
+    }
+    if std.sys.Fs.exists(out_path)? && !force {
+        std.sys.Stdio.eprintln("error: ${out_path} already exists (use --force)")
+        return 1u8
+    }
+    let err: Vec<str> = [""]
+    let inner: Vec<Entry> = Vec.new()
+    inner.push(Entry { path: "sysroot/", mode: 493, data: Vec.new(), is_dir: true })
+    collect_into(sysroot, "sysroot/", mut inner, mut err)?
+    if err[0] != "" {
+        std.sys.Stdio.eprintln("error: ${err[0]}")
+        return 1u8
+    }
+    sort_entries(mut inner)
+    let file_count: u64 = 0
+    let i: u64 = 0
+    while i < inner.len() {
+        if !inner[i].is_dir {
+            file_count = file_count + 1
+        }
+        i = i + 1
+    }
+    if file_count == 0 {
+        std.sys.Stdio.eprintln("error: sysroot ${sysroot} contains no files to inject")
+        return 1u8
+    }
+    let inner_tar = tar(inner, mut err)
+    if err[0] != "" {
+        std.sys.Stdio.eprintln("error: ${err[0]}")
+        return 1u8
+    }
+    let sysroot_tgz = gzip_stored(inner_tar)
+    let outer: Vec<Entry> = Vec.new()
+    if hooks_dir != "" {
+        let hook_path = "${hooks_dir}/hook.sh"
+        let distro_path = "${hooks_dir}/distro"
+        if !std.sys.Fs.exists(hook_path)? || !std.sys.Fs.exists(distro_path)? {
+            std.sys.Stdio.eprintln("error: --hooks-dir ${hooks_dir} must contain hook.sh and distro/")
+            return 1u8
+        }
+        let wd = workdir()
+        outer.push(Entry { path: "${wd}/hook.sh", mode: 493, data: std.sys.Fs.read(hook_path)?, is_dir: false })
+        outer.push(Entry { path: "${wd}/distro/", mode: 493, data: Vec.new(), is_dir: true })
+        collect_into(distro_path, "${wd}/distro/", mut outer, mut err)?
+        if err[0] != "" {
+            std.sys.Stdio.eprintln("error: ${err[0]}")
+            return 1u8
+        }
+    } else {
+        let embedded = embedded_entries()
+        let j: u64 = 0
+        while j < embedded.len() {
+            outer.push(Entry { path: embedded[j].path.clone(), mode: embedded[j].mode, data: embedded[j].data.clone(), is_dir: embedded[j].is_dir })
+            j = j + 1
+        }
+    }
+    let wd2 = workdir()
+    outer.push(Entry { path: "${wd2}/sysroot.tar.gz", mode: 420, data: sysroot_tgz, is_dir: false })
+    sort_entries(mut outer)
+    let outer_tar = tar(outer, mut err)
+    if err[0] != "" {
+        std.sys.Stdio.eprintln("error: ${err[0]}")
+        return 1u8
+    }
+    let archive = gzip_stored(outer_tar)
+    let parent = try { std.path.parent(out_path)? } catch { std.NotFound { .. } => "" }
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(out_path, archive)?
+    out("packed ${file_count} file(s) from ${sysroot} into ${out_path} (${archive.len()} bytes)\nreference it from /ventoy/ventoy.json under \"injection\"\n")?
+    0u8
+}
+
+pub fn read_archive(path: str, mut err: Vec<str>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    gunzip_stored(raw, mut err)
+}
+
+pub fn list_archive(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let err: Vec<str> = [""]
+    let data = read_archive(path, mut err)?
+    if err[0] != "" {
+        std.sys.Stdio.eprintln("error: ${err[0]}")
+        return 1u8
+    }
+    let entries = parse_tar(data)
+    let i: u64 = 0
+    while i < entries.len() {
+        out("${entries[i].path} ${entries[i].size}\n")?
+        if entries[i].path.ends_with("sysroot.tar.gz") {
+            let inner_raw = data.slice(entries[i].data_off, entries[i].data_off + entries[i].size)
+            let err2: Vec<str> = [""]
+            let inner = gunzip_stored(inner_raw, mut err2)
+            if err2[0] == "" {
+                let inner_entries = parse_tar(inner)
+                let j: u64 = 0
+                while j < inner_entries.len() {
+                    out("  ${inner_entries[j].path} ${inner_entries[j].size}\n")?
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    0u8
+}
+
+pub fn verify_archive(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let err: Vec<str> = [""]
+    let data = read_archive(path, mut err)?
+    if err[0] != "" {
+        std.sys.Stdio.eprintln("error: ${err[0]}")
+        return 1u8
+    }
+    let entries = parse_tar(data)
+    let required: Vec<str> = ["/hook.sh", "/sysroot.tar.gz", "/distro/functions.sh", "/distro/arch/hook.sh", "/distro/debian/hook.sh", "/distro/dracut/hook.sh", "/distro/fallback/hook.sh", "/distro/manjaro/hook.sh", "/distro/rhel7/hook.sh"]
+    let missing = ""
+    let r: u64 = 0
+    while r < required.len() {
+        let found = false
+        let i: u64 = 0
+        while i < entries.len() {
+            if entries[i].path.ends_with(required[r]) {
+                found = true
+                i = entries.len()
+            } else {
+                i = i + 1
+            }
+        }
+        if !found {
+            if missing != "" {
+                missing = "${missing}, "
+            }
+            missing = "${missing}${required[r]}"
+        }
+        r = r + 1
+    }
+    let wd = workdir()
+    let has_wd = false
+    let nested_off: u64 = 0
+    let nested_size: u64 = 0
+    let i2: u64 = 0
+    while i2 < entries.len() {
+        if entries[i2].path.starts_with(wd) {
+            has_wd = true
+        }
+        if entries[i2].path.ends_with("/sysroot.tar.gz") {
+            nested_off = entries[i2].data_off
+            nested_size = entries[i2].size
+        }
+        i2 = i2 + 1
+    }
+    if !has_wd {
+        if missing != "" {
+            missing = "${missing}, "
+        }
+        missing = "${missing}live_injection_<uuid>/ workdir"
+    }
+    if missing != "" {
+        std.sys.Stdio.eprintln("error: missing required entries: ${missing}")
+        return 1u8
+    }
+    let err2: Vec<str> = [""]
+    let inner = gunzip_stored(data.slice(nested_off, nested_off + nested_size), mut err2)
+    if err2[0] != "" {
+        std.sys.Stdio.eprintln("error: nested sysroot.tar.gz: ${err2[0]}")
+        return 1u8
+    }
+    let inner_entries = parse_tar(inner)
+    let files: u64 = 0
+    let j: u64 = 0
+    while j < inner_entries.len() {
+        if !inner_entries[j].is_dir {
+            files = files + 1
+        }
+        j = j + 1
+    }
+    if files == 0 {
+        std.sys.Stdio.eprintln("error: sysroot.tar.gz contains no files")
+        return 1u8
+    }
+    out("OK: ${entries.len()} outer entries, ${files} file(s) to inject, layout matches Ventoy live injection\n")?
+    0u8
+}
+
+pub fn write_hooks(out_dir: str, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(out_dir)? && !force {
+        std.sys.Stdio.eprintln("error: ${out_dir} already exists (use --force)")
+        return 1u8
+    }
+    std.sys.Fs.make_dir_all("${out_dir}/distro")?
+    std.sys.Fs.write("${out_dir}/hook.sh", std.bytes.of_str(hook_sh()))?
+    let paths = distro_paths()
+    let contents = distro_contents()
+    let i: u64 = 0
+    while i < paths.len() {
+        let p = "${out_dir}/distro/${paths[i]}"
+        let parent = try { std.path.parent(p)? } catch { std.NotFound { .. } => "" }
+        if parent != "" {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write(p, std.bytes.of_str(contents[i].clone()))?
+        i = i + 1
+    }
+    out("wrote hook.sh and distro/ scripts to ${out_dir} (edit, then pack --hooks-dir ${out_dir})\n")?
+    0u8
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            out(usage())?
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            out(usage())?
+            0u8
+        } else if cmd == "--version" || cmd == "-V" {
+            out("ventoy-live-injection 0.1.0 (Blood edition)\n")?
+            0u8
+        } else if cmd == "pack" {
+            let sysroot = ""
+            let out_path = "live_injection.tar.gz"
+            let hooks_dir = ""
+            let force = false
+            let bad = ""
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i]
+                if a == "-o" || a == "--output" || a == "--hooks-dir" {
+                    if i + 1 >= args.len() {
+                        bad = "missing value for ${a}"
+                        i = args.len()
+                    } else {
+                        if a == "--hooks-dir" {
+                            hooks_dir = args[i + 1].clone()
+                        } else {
+                            out_path = args[i + 1].clone()
+                        }
+                        i = i + 2
+                    }
+                } else if a == "--force" || a == "-f" {
+                    force = true
+                    i = i + 1
+                } else if !a.starts_with("-") && sysroot == "" {
+                    sysroot = a.clone()
+                    i = i + 1
+                } else {
+                    bad = "unexpected argument: ${a}"
+                    i = args.len()
+                }
+            }
+            if bad != "" {
+                std.sys.Stdio.eprintln("error: ${bad}")
+                1u8
+            } else if sysroot == "" {
+                std.sys.Stdio.eprintln("error: usage: ventoy-live-injection pack SYSROOT_DIR [-o OUT]")
+                1u8
+            } else {
+                pack(sysroot, out_path, hooks_dir, force)?
+            }
+        } else if cmd == "list" && args.len() == 2 {
+            list_archive(args[1])?
+        } else if cmd == "verify" && args.len() == 2 {
+            verify_archive(args[1])?
+        } else if cmd == "hooks" {
+            let out_dir = ""
+            let force = false
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--out" || args[i] == "-o" {
+                    if i + 1 < args.len() {
+                        out_dir = args[i + 1].clone()
+                        i = i + 1
+                    }
+                } else if args[i] == "--force" || args[i] == "-f" {
+                    force = true
+                }
+                i = i + 1
+            }
+            if out_dir == "" {
+                std.sys.Stdio.eprintln("error: usage: ventoy-live-injection hooks --out DIR")
+                1u8
+            } else {
+                write_hooks(out_dir, force)?
+            }
+        } else {
+            std.sys.Stdio.eprintln("error: unknown command: ${cmd}")
+            std.sys.Stdio.eprintln(usage())
+            1u8
+        }
+    }
+}
+
+test "crc32 known vector" {
+    assert crc32(std.bytes.of_str("123456789")) == 3421780262
+}
+
+test "gzip roundtrip" {
+    let data: Vec<u8> = Vec.filled<u8>(200000, 7u8)
+    let err: Vec<str> = [""]
+    let back = gunzip_stored(gzip_stored(data), mut err)
+    assert err[0] == ""
+    assert back.len() == 200000
+    assert back[199999] == 7u8
+}
+
+test "tar roundtrip" {
+    let entries: Vec<Entry> = Vec.new()
+    entries.push(Entry { path: "a/", mode: 493, data: Vec.new(), is_dir: true })
+    entries.push(Entry { path: "a/b.txt", mode: 420, data: std.bytes.of_str("hello"), is_dir: false })
+    let err: Vec<str> = [""]
+    let parsed = parse_tar(tar(entries, mut err))
+    assert err[0] == ""
+    assert parsed.len() == 2
+    assert parsed[1].path == "a/b.txt"
+    assert parsed[1].size == 5
+}
+
+test "embedded hooks fixed" {
+    let paths = distro_paths()
+    let contents = distro_contents()
+    let i: u64 = 0
+    let common = ""
+    let fallback = ""
+    while i < paths.len() {
+        if paths[i] == "injection_common_hook.sh" {
+            common = contents[i].clone()
+        }
+        if paths[i] == "fallback/hook.sh" {
+            fallback = contents[i].clone()
+        }
+        i = i + 1
+    }
+    assert common.contains(". /$$datadir/distro/functions.sh")
+    assert fallback.contains("cp -a ../injection_fallback_hook.sh /hooks/")
+}
